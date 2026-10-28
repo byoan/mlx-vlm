@@ -72,3 +72,16 @@ M3 Ultra-only tests retain their device guards and must be run on the Mac Studio
 Full-model throughput, acceptance rates and the original concurrent workload
 still require deployment testing. The previous branch remains the validated
 full-model fallback.
+
+## Merge of upstream 0.7.11 (2026-10-28)
+
+Local branch: `dev-qwen4-upstream-0.7.11`, merging `upstream/main` at `527c513a` into `dev-qwen4-upstream-main` (`d41d5cbe`). The previous branch is unchanged for rollback.
+
+- `BatchGenerator.remove()` takes upstream's multi-row prefill cancellation (#2273). Every prompt batch type, including `CohortPromptBatch`, implements `remove()`, so the old single-row fallback is gone.
+- `BatchQSAKVCache.filter` trims index keys by the KV cache's actual trim amount (upstream) and still drops the preallocated index buffers (fork).
+- Upstream #2357 removed the identity-keyed Qwen3.5 left-padding cache because padding arrays change in place. `batched_gdn.py` no longer advances that cache; lengths are still advanced. `_qwen3_5_left_padding_info` now reads padding on every call.
+- MLX 0.32.4 promotes each qmv input to float before summing a group (#2527). `verify_expert_reuse_source.metal` now does the same; `test_expert_reuse_matches_gather_qmm` checks bitwise equality with `mx.gather_qmm`. Before the fix, 77% of outputs differed by up to 0.078 on synthetic Q4 weights.
+- Qwen4 MoE routing indices use `mx.stop_gradient` (#2409); this has no inference effect.
+- Upstream #2525 releases a finished speculative batch's cache. Continuous Qwen4 admission into an empty batch replaces it wholesale, so it is unaffected; the cohort `limits` test records offsets at release time instead of after completion.
+
+Verified with MLX 0.32.4 and Transformers 5.21: the full `mlx_vlm/tests` suite passes (5,705 passed, 51 skipped, 700 subtests). No checkpoint-level throughput, acceptance-rate, or numerical parity run has been repeated on this branch.

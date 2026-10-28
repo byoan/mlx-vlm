@@ -81,7 +81,6 @@ def forward(self, layer, x, cache):
         )
         if hasattr(c, "advance"):
             c.advance(length)
-            helpers._qwen3_5_advance_left_padding_info(c, length)
             helpers._qwen3_5_advance_lengths_info(c, length)
         out = layer.norm(out, values[i][-1])
         result.append(self._linear(layer.out_proj, out.reshape(1, length, -1)))

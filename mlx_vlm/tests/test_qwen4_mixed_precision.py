@@ -129,3 +129,34 @@ def test_reject_incompatible_hyper_layout(hc, change):
         hc.hc_norm.weight = hc.hc_norm.weight.astype(mx.float32)
     with pytest.raises(ValueError):
         validate_hyper(hc)
+
+
+@pytest.mark.parametrize("rows", [20, 40])
+def test_expert_reuse_matches_gather_qmm(rows):
+    # MLX 0.32.4 promotes qmv inputs before summing a group; the kernel must too.
+    mx.random.seed(7)
+    w = (mx.random.normal((16, 2560, 640)) * 0.05).astype(mx.bfloat16)
+    weight, scales, biases = mx.quantize(w, group_size=64, bits=4)
+    ids = mx.sort(mx.random.randint(0, 16, (rows,)).astype(mx.uint32))
+    x = (mx.random.normal((rows, 1, 640)) * 2).astype(mx.bfloat16)
+    expected = mx.gather_qmm(
+        x,
+        weight,
+        scales,
+        biases,
+        rhs_indices=ids,
+        transpose=True,
+        bits=4,
+        group_size=64,
+        mode="affine",
+        sorted_indices=True,
+    ).squeeze(-2)
+    out = kernel("verify_expert_reuse_source")(
+        inputs=[x, weight, scales, biases, ids],
+        template=[("T", mx.bfloat16), ("K", 640), ("N", 2560)],
+        grid=(32, 640, rows),
+        threadgroup=(32, 2, 1),
+        output_shapes=[(rows, 2560)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    assert mx.array_equal(out, expected).item()

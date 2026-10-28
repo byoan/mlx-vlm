@@ -506,8 +506,9 @@ class BatchQSAKVCache:
         return self.kv_cache.make_mask(*args, **kwargs)
 
     def filter(self, batch_indices):
-        min_left = int(self.left_padding[batch_indices].min().item())
+        previous_length = self.kv_cache._idx
         self.kv_cache.filter(batch_indices)
+        trimmed = previous_length - self.kv_cache._idx
         self.clear_index_blocks()
         if self.index_keys is None:
             return
@@ -516,10 +517,10 @@ class BatchQSAKVCache:
             self.index_position_ids = self.index_position_ids[:, batch_indices]
         else:
             self.index_position_ids = self.index_position_ids[batch_indices]
-        if min_left > 0:
-            self.index_keys = self.index_keys[:, min_left:]
-            self.index_position_ids = self.index_position_ids[..., min_left:]
-            self.index_offset -= min_left
+        if trimmed > 0:
+            self.index_keys = self.index_keys[:, trimmed:]
+            self.index_position_ids = self.index_position_ids[..., trimmed:]
+            self.index_offset -= trimmed
         self._index_block_keys_buffer = None
         self._index_keys_buffer = None
         self._index_position_ids_buffer = None
@@ -2192,6 +2193,7 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
             gates = mx.softmax(projection[..., :split], axis=-1, precise=True)
             top_k = feed_forward.top_k
             indices = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
+            indices = mx.stop_gradient(indices)
             scores = mx.take_along_axis(gates, indices, axis=-1)
             scores = scores / scores.sum(axis=-1, keepdims=True)
             shared_gate = mx.sigmoid(projection[..., split:])

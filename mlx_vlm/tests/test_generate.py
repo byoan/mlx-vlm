@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import importlib
 import logging
 import sys
 import types
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -32,6 +34,7 @@ from mlx_vlm.generate import dispatch as dispatch_module
 from mlx_vlm.generate import normalize_resize_shape
 from mlx_vlm.models.base import InputEmbeddingsFeatures, LanguageModelOutput
 from mlx_vlm.models.cache import (
+    ArraysCache,
     BatchKVCache,
     BufferedRotatingKVCache,
     KVCache,
@@ -268,6 +271,66 @@ class TestGenerationBatch:
         batch.filter([0])
 
         assert calls == [("eval", (0, 1)), ("filter-cache", [0])]
+
+    def test_filter_releases_pending_arrays_without_cyclic_gc(self):
+        batch = self._mrope_batch([0], [[0]])
+        pending_fields = (
+            "_current_tokens",
+            "_current_lps",
+            "_next_tokens",
+            "_next_lps",
+            "_next_top_idx",
+            "_next_top_lp",
+            "_rope_deltas",
+        )
+        for field in pending_fields:
+            setattr(batch, field, mx.ones((1, 2)))
+        batch.prompt_cache = [
+            SimpleNamespace(state=(mx.ones((1, 2, 3, 4)), [mx.zeros((1, 2, 3, 4))]))
+        ]
+        refs = [weakref.ref(getattr(batch, field)) for field in pending_fields]
+        refs.extend(
+            (
+                weakref.ref(batch.prompt_cache[0].state[0]),
+                weakref.ref(batch.prompt_cache[0].state[1][0]),
+            )
+        )
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            batch.filter([])
+            assert all(ref() is None for ref in refs)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+            gc.collect()
+
+    def test_eval_pending_state_materializes_nested_arrays(self, monkeypatch):
+        batch = self._mrope_batch([0], [[0]])
+        batch._next_tokens = mx.array([5]) + 1
+        batch.prompt_cache = [
+            SimpleNamespace(state=(mx.array([1]) + 2, [None, mx.array([3]) + 4])),
+            SimpleNamespace(),
+        ]
+        expected = (
+            batch._next_tokens,
+            batch._rope_deltas,
+            batch.prompt_cache[0].state[0],
+            batch.prompt_cache[0].state[1][1],
+        )
+        evaluated = []
+        original_eval = mx.eval
+
+        def record_eval(*arrays):
+            evaluated.extend(id(array) for array in arrays)
+            original_eval(*arrays)
+
+        monkeypatch.setattr(mx, "eval", record_eval)
+        batch._eval_pending_state()
+        assert set(evaluated) == {id(array) for array in expected}
+        assert len(evaluated) == len(expected)
+        assert [array.tolist() for array in expected] == [[6], [[0]], [3], [7]]
 
     @staticmethod
     def _capture(value, B):
@@ -579,6 +642,51 @@ class TestBatchGenerator:
             (200, 11),
         ]
 
+    def test_speculative_generation_batch_releases_cache_when_finished(
+        self, monkeypatch
+    ):
+        closed = []
+
+        def fake_rounds(*args, **kwargs):
+            del args, kwargs
+            try:
+                yield [1], {"round_pos": 0, "round_len": 1}
+                yield [2], {"round_pos": 0, "round_len": 1}
+            finally:
+                closed.append(True)
+
+        monkeypatch.setattr(ar_module, "run_speculative_server_rounds", fake_rounds)
+
+        cache = [SimpleNamespace(state=mx.zeros((4,)))]
+        batch = SpeculativeGenerationBatch(
+            model=SimpleNamespace(),
+            draft_model=SimpleNamespace(),
+            draft_kind="mtp",
+            uids=[100],
+            first_tokens=mx.array([0], dtype=mx.int32),
+            prompt_cache=cache,
+            sampler=lambda logprobs: mx.argmax(logprobs, axis=-1),
+            stop_criteria=lambda token: token == 1,
+            max_tokens=[10],
+            hidden=mx.zeros((1, 1, 1)),
+            shared_kv_states={"k": mx.zeros((1,))},
+            prompt_tokens=mx.array([[0]], dtype=mx.int32),
+        )
+
+        batch.next()
+        assert batch.prompt_cache is cache
+
+        responses = batch.next()
+        assert [(r.uid, r.token, r.finish_reason) for r in responses] == [
+            (100, 1, "stop")
+        ]
+        assert len(batch) == 0
+        assert batch.prompt_cache == []
+        assert batch.hidden is None
+        assert batch.shared_kv_states is None
+        assert closed == [True]
+        assert batch.next() == []
+
     def test_generation_batch_extend_expands_compact_processor_state(self):
         sampler = lambda logprobs: mx.argmax(logprobs, axis=-1)
         stop_criteria = lambda token: False
@@ -662,16 +770,116 @@ class TestBatchGenerator:
         gen.insert([[1, 2, 3]])
         assert gen.remove(9999) is False
 
+    @pytest.mark.parametrize("cancelled_row", [0, 1])
+    def test_remove_from_active_prefill(
+        self, mock_model, mock_processor, cancelled_row
+    ):
+        with contextlib.closing(
+            BatchGenerator(
+                mock_model.language_model,
+                mock_processor,
+                prefill_batch_size=2,
+                prefill_step_size=3,
+                max_tokens=2,
+            )
+        ) as gen:
+            prompts = [[1, 2, 3, 4], list(range(1, 14))]
+            uids = gen.insert(
+                prompts,
+                prompt_kwargs=[
+                    {"inputs_embeds": mx.zeros((1, len(ids), 4))} for ids in prompts
+                ],
+            )
+            gen.next()
+            batch = gen._prompt_batch
+            survivor = uids[1 - cancelled_row]
+
+            assert gen.remove(uids[cancelled_row]) is True
+            assert gen._prompt_batch is batch
+            assert batch.uids == [survivor]
+            assert batch._processed_prompt_columns == 3
+            assert batch._input_ids.shape == (1, 10)
+            assert not gen.unprocessed_prompts
+
+            responses = []
+            for _ in range(10):
+                if not gen.has_work:
+                    break
+                progress, tokens = gen.next()
+                assert all(p.uid == survivor for p in progress)
+                responses.extend(tokens)
+            assert not gen.has_work
+            assert responses and all(r.uid == survivor for r in responses)
+
+    def test_remove_all_prefill_rows_releases_apc(self, mock_model, mock_processor):
+        manager = MagicMock()
+        blocks = [object(), object()]
+        with contextlib.closing(
+            BatchGenerator(mock_model.language_model, mock_processor)
+        ) as gen:
+            batch = PromptProcessingBatch(
+                model=mock_model.language_model,
+                uids=[0, 1],
+                input_ids=[[1, 2], [3, 4]],
+                max_tokens=[1, 1],
+                inputs_embeds=mx.zeros((2, 2, 4)),
+                prompt_kwargs={},
+                warm_cache=[],
+                apc_manager=manager,
+                apc_meta=[{"apc_blocks": [block]} for block in blocks],
+            )
+            gen._prompt_batch = batch
+
+            assert gen.remove(0) is True
+            manager.release.assert_called_once_with([blocks[0]])
+            assert gen.remove(1) is True
+            manager.release.assert_called_with([blocks[1]])
+            assert manager.release.call_count == 2
+            assert gen._prompt_batch is None
+            assert not gen.has_work
+
+    def test_remove_right_padded_prefill_preserves_finished_rows(self):
+        class EchoModel:
+            def __call__(self, inputs, **kwargs):
+                return SimpleNamespace(logits=mx.eye(16)[inputs])
+
+        batch = PromptProcessingBatch(
+            model=EchoModel(),
+            uids=[10, 11, 12],
+            input_ids=[[1, 2, 3, 4, 5, 6, 7], [5, 6], [6, 7, 8]],
+            max_tokens=[1, 1, 1],
+            inputs_embeds=mx.zeros((3, 7, 4)),
+            prompt_kwargs={
+                "position_ids": mx.broadcast_to(mx.arange(7)[None, None], (3, 3, 7)),
+                "rope_deltas": mx.array([[10], [11], [12]]),
+            },
+            prefill_step_size=2,
+            warm_cache=[],
+            right_pad_per_row=[0, 5, 4],
+        )
+        batch.prompt_step()
+        batch.remove(10)
+        assert batch._prompt_kwargs["position_ids"].shape == (3, 2, 5)
+        assert batch._prompt_kwargs["rope_deltas"].tolist() == [[11], [12]]
+        while batch.needs_processing():
+            batch.prompt_step()
+        decoded = batch.generate(lambda x: mx.argmax(x, axis=-1), lambda _: False)
+        assert [(r.uid, r.token) for r in decoded.next()] == [(11, 6), (12, 8)]
+
     def test_remove_cancels_image_prefill_and_releases_cache(
         self, mock_model, mock_processor
     ):
         gen = BatchGenerator(
             model=mock_model.language_model, processor=mock_processor, max_tokens=50
         )
-        prompt_batch = SimpleNamespace(
+        prompt_batch = PromptProcessingBatch(
+            model=mock_model.language_model,
             uids=[7],
-            prompt_cache=[MagicMock()],
-            input_ids=mx.array([[1, mock_model.config.image_token_index, 2]]),
+            max_tokens=[50],
+            input_ids=[[1, mock_model.config.image_token_index, 2]],
+            inputs_embeds=mx.zeros((1, 3, 4)),
+            prompt_kwargs={},
+            warm_cache=[BatchKVCache([0])],
         )
         gen._prompt_batch = prompt_batch
 
@@ -742,8 +950,123 @@ def test_batch_generate_media(case, mock_model, mock_processor, capsys):
         assert "[batch_generate]" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("kind", ["audios", "videos"])
+def test_batch_generate_routes_audio_and_video(kind, mock_model, mock_processor):
+    media = [f"{kind}-0", f"{kind}-1"]
+    stats = BatchStats(prompt_tokens=20, generation_tokens=10)
+    if kind == "audios":
+        mock_processor.supports_multiple_audio = True
+    with patch.object(
+        ar_module, "_generate_batch", return_value=(["first", "second"], stats)
+    ) as run:
+        response = ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["one", "two"],
+            **{kind: media},
+        )
+
+    assert response.texts == ["first", "second"]
+    assert run.call_args.kwargs[kind] == media
+
+
+def test_batch_generate_combines_media_and_text(mock_model, mock_processor):
+    stats = BatchStats()
+    with patch.object(
+        ar_module,
+        "_generate_batch",
+        return_value=(["media", "text"], stats),
+    ) as run:
+        response = ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            audios=["audio"],
+            videos=["video"],
+            prompts=["media prompt", "text prompt"],
+            max_tokens=[20, 10],
+        )
+
+    assert response.texts == ["media", "text"]
+    run.assert_called_once()
+    assert run.call_args.kwargs["audios"] == ["audio"]
+    assert run.call_args.kwargs["videos"] == ["video"]
+    assert run.call_args.kwargs["max_tokens"] == [20, 10]
+
+
+def test_batch_generate_rejects_more_media_than_prompts(mock_model, mock_processor):
+    with pytest.raises(ValueError, match="3 audios for 2 prompts"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["one", "two"],
+            audios=["a", "b", "c"],
+        )
+
+
+def test_batch_generate_rejects_unsupported_audio_batch(mock_model, mock_processor):
+    with pytest.raises(ValueError, match="does not support batched audio"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["one", "two"],
+            audios=["a", "b"],
+        )
+
+
 class TestBatchGenerate:
     """Tests for the batch_generate function."""
+
+    def test_video_sampling_options_are_row_safe_and_not_generation_kwargs(
+        self, mock_model, mock_processor
+    ):
+        class _StopGenerator(Exception):
+            pass
+
+        template_kwargs = []
+
+        def apply_template(processor, config, prompt, **kwargs):
+            template_kwargs.append(kwargs)
+            return prompt
+
+        def prepare(processor, **kwargs):
+            assert kwargs["fps"] == [1]
+            assert kwargs["nframes"] == 8
+            assert kwargs["max_frames"] == 16
+            return {
+                "input_ids": mx.array([[1, 2], [3, 4]]),
+                "attention_mask": mx.ones((2, 2)),
+            }
+
+        def make_generator(*args, **kwargs):
+            assert "fps" not in kwargs
+            assert "nframes" not in kwargs
+            assert "max_frames" not in kwargs
+            raise _StopGenerator
+
+        embedding_output = InputEmbeddingsFeatures(inputs_embeds=mx.zeros((2, 2, 4)))
+        with (
+            patch.object(ar_module, "apply_chat_template", side_effect=apply_template),
+            patch.object(ar_module, "prepare_inputs", side_effect=prepare),
+            patch.object(
+                mock_model, "get_input_embeddings", return_value=embedding_output
+            ),
+            patch.object(ar_module, "BatchGenerator", side_effect=make_generator),
+            pytest.raises(_StopGenerator),
+        ):
+            ar_module._generate_batch(
+                mock_model,
+                mock_processor,
+                prompts=["video", "text"],
+                videos=["clip.mp4"],
+                fps=[1],
+                nframes=8,
+                max_frames=16,
+            )
+
+        assert template_kwargs[0]["video"] == "clip.mp4"
+        assert template_kwargs[0]["fps"] == 1
+        assert template_kwargs[1]["video"] is None
+        assert template_kwargs[1]["fps"] == 1
 
     def test_generate_batch_passes_mask_and_split_prompt_kwargs_to_generator(
         self, mock_model, mock_processor
@@ -805,7 +1128,7 @@ class TestBatchGenerate:
             patch.object(
                 ar_module,
                 "apply_chat_template",
-                side_effect=lambda processor, config, prompt, num_images=0: prompt,
+                side_effect=lambda processor, config, prompt, **kwargs: prompt,
             ),
             patch.object(
                 ar_module,
@@ -988,6 +1311,50 @@ def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
     assert all(call.kwargs == {"extra_hash": 0} for call in calls)
 
 
+@pytest.mark.parametrize(
+    "geometry",
+    ["image_grid_thw", "image_grid_hw", "image_permutations", "image_position_ids"],
+)
+def test_stream_generate_cache_preserves_image_metadata(geometry, monkeypatch):
+    from mlx_vlm.vision_cache import VisionFeatureCache
+
+    vision_cache = VisionFeatureCache()
+    encode = MagicMock(side_effect=lambda pixels, **kwargs: [kwargs[geometry]])
+    model = SimpleNamespace(config=MockConfig(), encode_images=encode)
+    processor = SimpleNamespace(stopping_criteria=lambda token: False)
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dispatch_module,
+        "make_streaming_detokenizer",
+        lambda _: MagicMock(last_segment=""),
+    )
+
+    def decode(*args, **kwargs):
+        assert mx.array_equal(kwargs["cached_image_features"][0], kwargs[geometry])
+        yield 7, mx.zeros((4,))
+
+    monkeypatch.setattr(dispatch_module, "generate_step", decode)
+    for layout in (0, 1, 0):
+        list(
+            dispatch_module.stream_generate(
+                model,
+                processor,
+                prompt="",
+                image="same.png",
+                input_ids=mx.array([[1, 2]]),
+                pixel_values=mx.zeros((16, 3)),
+                mask=None,
+                prompt_cache=[],
+                vision_cache=vision_cache,
+                max_tokens=1,
+                **{geometry: mx.array([layout])},
+            )
+        )
+    assert encode.call_count == len(vision_cache) == 2
+
+
 @pytest.mark.parametrize("value", [224, "22", [1.5], [True], [1, 2, 3]])
 def test_normalize_resize_shape_rejects_invalid_values(value):
     with pytest.raises(ValueError, match="resize_shape must contain 1 or 2 integers"):
@@ -1050,6 +1417,12 @@ def test_cached_prefix_rope_forwards_full_prompt_metadata():
 
 
 class TestPrefixCacheReuseTrim:
+    def test_hybrid_with_untrimmable_state_is_not_reusable(self):
+        # conv/linear-attention layers keep an ArraysCache, which has no trim()
+        caches = [self._fill(KVCache(), 20), ArraysCache(1)]
+        assert dispatch_module._prefix_cache_trim_amount(caches, 8) is None
+        assert dispatch_module._prefix_cache_trim_amount(caches, 20) == 0
+
     """Prompt-cache prefix reuse must trim each cache through its own trim()
     contract. A raw ``keys[..., :prefix_len, :]`` slice corrupts rotating
     (sliding-window) ring buffers -- silent wrong output, or a shape crash once
@@ -1635,6 +2008,38 @@ def test_sampling_filter_matches_numpy(name, values, reference, tolerance):
         assert (output != -mx.inf).tolist() == [True, False, False, False, False]
 
 
+@pytest.mark.parametrize("penalty", [None, 0.0, 1.0, 1.1])
+def test_neutral_repetition_penalty_preserves_other_processors(penalty):
+    processors = sampling.make_logits_processors(
+        repetition_penalty=penalty, presence_penalty=1.0, frequency_penalty=1.0
+    )
+    assert len(processors) == (3 if penalty == 1.1 else 2)
+    tokens = mx.array([0, 0, 1])
+    logits = mx.array([[2.0, -2.0, 3.0]])
+    for processor in processors:
+        logits = processor(tokens, logits)
+    expected = [2.0 / 1.1 - 3, -2.0 * 1.1 - 2, 3.0] if penalty == 1.1 else [-1, -4, 3]
+    assert mx.allclose(logits, mx.array([expected])).item()
+    if penalty != 1.1:
+        assert sampling.make_logits_processors(repetition_penalty=penalty) == []
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("typical_p", [0.2, 0.5, 0.9])
+def test_typical_p_low_precision_logprobs_match_float32(dtype, typical_p):
+    # A float16/bfloat16 running sum of many small probabilities stops growing
+    # below typical_p, which kept every token.
+    vocab_size = 32768
+    logits = mx.random.normal((1, vocab_size), key=mx.random.key(0)) * 2.0
+    logprobs = (logits - mx.logsumexp(logits, axis=-1, keepdims=True)).astype(dtype)
+    expected = sampling.apply_typical_p(logprobs.astype(mx.float32), typical_p)
+    actual = sampling.apply_typical_p(logprobs, typical_p)
+    assert actual.dtype == dtype
+    kept = actual > -mx.inf
+    assert kept.sum().item() < vocab_size
+    assert mx.array_equal(kept, expected > -mx.inf).item()
+
+
 @pytest.mark.parametrize(
     "shape,dtype,top_p",
     [
@@ -1700,6 +2105,362 @@ def test_positioned_target_sampler_honors_top_k(module_name, top_p):
     )
     mx.eval(tokens)
     assert set(tokens.tolist()) <= {2, 3}
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("top_p", [1e-8, 1e-3, 0.7])
+def test_top_p_preserves_tied_maxima_and_dtype(dtype, top_p):
+    # Include pre-filtered and unnormalized rows: use each row's own mass.
+    logprobs = mx.log(mx.array([[0.1, 0.45, 0.45], [0.0, 0.2, 0.8]])) - 0.2
+    logprobs = logprobs.astype(dtype)
+    filtered = sampling.apply_top_p(logprobs, top_p)
+    assert filtered.dtype == dtype
+    assert (filtered > -mx.inf).tolist() == [
+        [False, True, True],
+        [False, False, True],
+    ]
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("top_p", [1e-8, 1e-3])
+def test_tiny_top_p_across_sampling_paths(dtype, top_p):
+    logits = mx.array([[0.0, 1.0, 3.0, 2.0]])
+    logprobs = (logits - mx.logsumexp(logits, axis=-1, keepdims=True)).astype(dtype)
+    assert sampling.make_sampler(temp=1.0, top_p=top_p)(logprobs).tolist() == [2]
+    assert sampling.top_p_sampling(logprobs, top_p, 1.0).tolist() == [2]
+    for module_name in ("mlx_vlm.generate.ar", "mlx_vlm.server.generation"):
+        sampler = importlib.import_module(module_name)._PositionedTargetSampler(
+            temperature=1.0, top_p=top_p, seed=42
+        )
+        assert sampler(logprobs).tolist() == [2]
+        assert sampler.sample_target(logprobs, row_ids=[0], positions=[0]).tolist() == [
+            2
+        ]
+
+
+@pytest.mark.parametrize(
+    "module_name", ["mlx_vlm.generate.ar", "mlx_vlm.server.generation"]
+)
+def test_positioned_top_p_samples_both_tied_maxima(module_name):
+    sampler = importlib.import_module(module_name)._PositionedTargetSampler(
+        temperature=1.0, top_p=1e-8, seed=42
+    )
+    logprobs = mx.log(mx.array([[0.1, 0.45, 0.45]]))
+    draws = 128
+    samples = sampler.sample_target(
+        mx.repeat(logprobs, draws, axis=0),
+        row_ids=[0] * draws,
+        positions=list(range(draws)),
+    )
+    assert set(samples.tolist()) == {1, 2}
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1e-300, 1e-39, 1e-5, 0.009, 0.01, 0.1])
+@pytest.mark.parametrize("options", [{}, {"top_p": 0.9}, {"p_less": True}])
+def test_sampler_clamps_positive_temperature(temperature, options):
+    logprobs = mx.log(mx.array([[0.1, 0.449, 0.451]] * 128))
+    effective = 0.01 if 0 < temperature < 0.01 else temperature
+    mx.random.seed(42)
+    actual = sampling.make_sampler(temp=temperature, **options)(logprobs)
+    mx.eval(actual)
+    mx.random.seed(42)
+    expected = sampling.make_sampler(temp=effective, **options)(logprobs)
+    assert actual.tolist() == expected.tolist()
+    if temperature > 0 and not options.get("p_less"):
+        assert set(actual.tolist()) == {1, 2}
+    if temperature == 0:
+        assert set(actual.tolist()) == {2}
+
+
+@pytest.mark.parametrize("seed", [None, 42])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("top_p", [0.0, 0.9])
+@pytest.mark.parametrize("temperature", [1e-39, 1e-5])
+def test_generate_step_clamps_temperature(seed, dtype, top_p, temperature):
+    model = MagicMock(config=SimpleNamespace())
+    model.language_model.return_value = LanguageModelOutput(
+        logits=mx.array([[[-4.0, 0.0, 0.003]]], dtype=dtype)
+    )
+    model.get_input_embeddings.return_value = InputEmbeddingsFeatures(
+        inputs_embeds=mx.zeros((1, 1, 4))
+    )
+
+    def sample(temp):
+        mx.random.seed(42)
+        return [
+            token
+            for token, _ in generate_module.generate_step(
+                mx.array([[1]]),
+                model,
+                pixel_values=None,
+                mask=None,
+                max_tokens=32,
+                temperature=temp,
+                top_p=top_p,
+                seed=seed,
+            )
+        ]
+
+    actual = sample(temperature)
+    assert actual == sample(0.01)
+    assert set(actual) == {1, 2}
+
+
+@pytest.mark.parametrize("penalty", ["repetition", "presence", "frequency"])
+@pytest.mark.parametrize("context_size", [0, 3, 20])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize(
+    "history",
+    [
+        [],
+        [0, 0, 2, 5, 0],
+        [-1, 0, 2, -1, 2, 0],
+        [-200, -1, 6, 7, 2**31 - 1],
+        [2, 2, 2, -200, 6, 0],
+    ],
+    ids=["empty", "valid-repeats", "negative-marker", "only-invalid", "window-edge"],
+)
+def test_penalties_ignore_non_vocabulary_ids(
+    penalty, context_size, compiled, dtype, history
+):
+    values = [[0, -3, 3, 6, -6, 9], [3, 6, -6, 0, 9, -3]]
+    expected = np.array(values, dtype=np.float32)
+    window = history[-context_size:]
+    for token in set(window):
+        if not 0 <= token < expected.shape[-1]:
+            continue
+        if penalty == "repetition":
+            expected[:, token] = np.where(
+                expected[:, token] < 0,
+                expected[:, token] * 1.5,
+                expected[:, token] / 1.5,
+            )
+        else:
+            count = window.count(token) if penalty == "frequency" else 1
+            expected[:, token] -= 1.5 * count
+
+    processor = getattr(sampling, f"make_{penalty}_penalty")(1.5, context_size)
+    if compiled:
+        processor = mx.compile(processor)
+    actual = processor(mx.array(history, dtype=mx.int32), mx.array(values, dtype=dtype))
+    assert actual.dtype == dtype
+    np.testing.assert_array_equal(np.array(actual.astype(mx.float32)), expected)
+
+
+@pytest.mark.parametrize("penalty", ["repetition", "presence", "frequency"])
+@pytest.mark.parametrize("unsigned_array", [False, True], ids=["list", "uint32"])
+def test_penalties_preserve_token_container_support(penalty, unsigned_array):
+    tokens = [0, 0, 1, 1000]
+    if unsigned_array:
+        tokens = mx.array(tokens + [2**32 - 1], dtype=mx.uint32)
+    else:
+        tokens.append(-200)
+    processor = getattr(sampling, f"make_{penalty}_penalty")(1.5)
+    expected = {
+        "repetition": [[2.0, 4.0, 9.0]],
+        "presence": [[1.5, 4.5, 9.0]],
+        "frequency": [[0.0, 4.5, 9.0]],
+    }
+    assert processor(tokens, mx.array([[3.0, 6.0, 9.0]])).tolist() == expected[penalty]
+
+
+@pytest.mark.parametrize("penalty", ["repetition", "presence", "frequency"])
+@pytest.mark.parametrize("marker", [-200, 256], ids=["negative", "past-vocab"])
+@pytest.mark.parametrize("prefill_step_size", [None, 1, 2048])
+def test_generate_step_penalties_ignore_image_markers(
+    penalty, marker, prefill_step_size
+):
+    prompt = mx.array([[1, marker, 2]])
+    scores = [0.0] * 256
+    scores[56], scores[57] = 10.0, 9.5
+    model = SimpleNamespace(
+        config=SimpleNamespace(),
+        language_model=lambda *args, **kwargs: LanguageModelOutput(
+            logits=mx.array(scores)[None, None, :]
+        ),
+        get_input_embeddings=lambda *args, **kwargs: InputEmbeddingsFeatures(
+            inputs_embeds=mx.zeros((1, 12, 4))
+        ),
+    )
+    seen = []
+
+    def record_history(tokens, logits):
+        seen.append(tokens.tolist())
+        return logits
+
+    generated = list(
+        generate_module.generate_step(
+            prompt,
+            model,
+            pixel_values=None,
+            mask=None,
+            prompt_cache=[],
+            max_tokens=2,
+            temperature=0,
+            prefill_step_size=prefill_step_size,
+            logits_processors=[record_history],
+            **{f"{penalty}_penalty": 1.1, f"{penalty}_context_size": 0},
+        )
+    )
+    tokens = [token for token, _ in generated]
+    assert tokens == [56, 57]
+    for i, history in enumerate(seen):
+        assert history == prompt[0].tolist() + tokens[:i]
+
+
+@pytest.mark.parametrize("prefix_length", [0, 2, 9])
+@pytest.mark.parametrize("prefill_step_size", [None, 1, 4, 2048])
+@pytest.mark.parametrize("penalty", ["repetition", "presence", "frequency"])
+def test_generate_step_preserves_history_across_prefill(
+    prefix_length, prefill_step_size, penalty
+):
+    prompt = mx.array([[2, 0, 2, 4]])
+    scores = mx.array([0.0, 0.0, 10.0, 9.5, 0.0])
+    model = SimpleNamespace(
+        config=SimpleNamespace(),
+        language_model=lambda *args, **kwargs: LanguageModelOutput(
+            logits=scores[None, None, :]
+        ),
+        get_input_embeddings=lambda *args, **kwargs: InputEmbeddingsFeatures(
+            inputs_embeds=mx.zeros((1, prefix_length + prompt.shape[1], 4))
+        ),
+    )
+    seen = []
+
+    def record_history(tokens, logits):
+        seen.append(tokens.tolist())
+        return logits
+
+    generated = list(
+        generate_module.generate_step(
+            prompt,
+            model,
+            pixel_values=None,
+            mask=None,
+            prompt_cache=[],
+            max_tokens=4,
+            temperature=0,
+            prefill_step_size=prefill_step_size,
+            logits_processors=[record_history],
+            **{f"{penalty}_penalty": 1.1, f"{penalty}_context_size": 0},
+        )
+    )
+    tokens = [token for token, _ in generated]
+    # Token 2 wins without the prompt penalty; token 3 wins with it.
+    assert tokens[0] == 3
+    assert len(seen) == len(tokens) + 1  # Includes the pending decode step.
+    for i, history in enumerate(seen):
+        assert history == prompt[0].tolist() + tokens[:i]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("prefill_step_size", [1, 2, 4, 2048])
+def test_nemotron_visual_prefix_chunked_generation(
+    batch, prefill_step_size, mock_processor, monkeypatch
+):
+    from mlx_vlm.models.nemotron_parse_v3_5 import (
+        Model,
+        ModelConfig,
+        TextConfig,
+        VisionConfig,
+    )
+
+    mx.random.seed(7)
+    model = Model(
+        ModelConfig(
+            vision_config=VisionConfig(
+                hidden_size=32, num_heads=4, mlp_ratio=2, num_layers=1, neck_dim=32
+            ),
+            text_config=TextConfig(
+                d_model=32,
+                decoder_attention_heads=4,
+                self_attention_kv_heads=2,
+                decoder_ffn_dim=64,
+                decoder_layers=2,
+                vocab_size=48,
+            ),
+        )
+    )
+    prompt = mx.array([[2, 0, 7, 8, 9, 10]])
+    pixels = mx.zeros((16, 768))
+    media = {
+        "image_sizes": mx.array([[32, 128]]),
+        "content_sizes": mx.array([[32, 128]]),
+    }
+    embeds = model.get_input_embeddings(prompt, pixels, **media).inputs_embeds
+    prefill_lengths, prefill_logits = [], []
+    original_call = type(model.language_model).__call__
+
+    def record_forward(self, *args, **kwargs):
+        output = original_call(self, *args, **kwargs)
+        if kwargs.get("inputs_embeds") is not None:
+            prefill_lengths.append(kwargs["inputs_embeds"].shape[1])
+            prefill_logits.append(output.logits[:, -1, :])
+        return output
+
+    monkeypatch.setattr(type(model.language_model), "__call__", record_forward)
+
+    def run(step):
+        prefill_lengths.clear()
+        prefill_logits.clear()
+        seen = []
+
+        def record_history(tokens, logits):
+            seen.append(tokens.tolist())
+            return logits
+
+        if batch:
+            processors = sampling.make_logits_processors(
+                repetition_penalty=1.1, repetition_context_size=0
+            ) + [record_history]
+            with contextlib.closing(
+                BatchGenerator(
+                    model.language_model,
+                    mock_processor,
+                    max_tokens=4,
+                    stop_tokens={100},
+                    prefill_step_size=step,
+                )
+            ) as generator:
+                generator.insert(
+                    prompt,
+                    prompt_kwargs=[{"inputs_embeds": embeds}],
+                    logits_processors=[processors],
+                )
+                tokens = []
+                while generator.has_work:
+                    _, responses = generator.next()
+                    tokens.extend(response.token for response in responses)
+        else:
+            tokens = [
+                token
+                for token, _ in generate_module.generate_step(
+                    prompt,
+                    model,
+                    pixels,
+                    None,
+                    **media,
+                    max_tokens=4,
+                    temperature=0,
+                    prefill_step_size=step,
+                    repetition_penalty=1.1,
+                    repetition_context_size=0,
+                    logits_processors=[record_history],
+                )
+            ]
+        assert len(tokens) == 4
+        for i, history in enumerate(seen):
+            assert history == prompt[0].tolist() + tokens[:i]
+        return tokens, np.asarray(prefill_logits[-1])
+
+    expected_tokens, expected_logits = run(None)
+    actual_tokens, actual_logits = run(prefill_step_size)
+    assert len(prefill_lengths) > 1
+    assert max(prefill_lengths) <= prefill_step_size
+    assert sum(prefill_lengths) == embeds.shape[1]
+    assert actual_tokens == expected_tokens
+    np.testing.assert_allclose(actual_logits, expected_logits, atol=1e-5, rtol=1e-5)
 
 
 # Loading and utility contracts
@@ -1772,3 +2533,54 @@ def test_generate_step_evaluates_cache_periodically(max_tokens, cache_evals):
     assert eval_mock.call_count == 1 + cache_evals
     if cache_evals:
         eval_mock.assert_called_with([cache_state])
+
+
+def test_generate_audio_prepares_inputs_once_and_saves_wav(monkeypatch, tmp_path):
+    audio_module = __import__("mlx_vlm.generate.audio", fromlist=[""])
+    result = audio_module.AudioGenerationResult(
+        text="hi", audio=mx.zeros(240), audio_tokens=mx.zeros((12, 1))
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_type="lfm3_audio"),
+        joint_audio_text_generation=True,
+        generate_audio=MagicMock(return_value=result),
+    )
+    features = mx.ones((1, 128, 8))
+    prepare = MagicMock(
+        return_value=dict(
+            input_ids=mx.array([[1, 2]]),
+            attention_mask=mx.ones((1, 2)),
+            input_features=features,
+        )
+    )
+    monkeypatch.setattr(audio_module, "prepare_inputs", prepare)
+    monkeypatch.setattr(
+        audio_module, "wired_limit", lambda *a: contextlib.nullcontext()
+    )
+    processor = SimpleNamespace(tokenizer=object())
+    out = audio_module.generate_audio(
+        model,
+        processor,
+        "prompt",
+        audio=["input.wav"],
+        output_audio_path=tmp_path / "out.wav",
+        temperature=0.0,
+        generation_mode="audio",
+    )
+    assert prepare.call_count == 1
+    assert prepare.call_args.kwargs["audio"] == ["input.wav"]
+    call = model.generate_audio.call_args.kwargs
+    assert call["input_ids"].tolist() == [[1, 2]]
+    assert call["tokenizer"] is processor.tokenizer
+    assert call["input_features"] is features
+    assert "attention_mask" not in call
+    assert call["temperature"] == 0.0
+    assert call["generation_mode"] == "audio"
+    assert out.text == "hi"
+    assert out.path.is_file()
+    with pytest.raises(ValueError, match=r"\.wav"):
+        audio_module.generate_audio(
+            model, processor, "prompt", output_audio_path="out.mp3"
+        )
+    with pytest.raises(ValueError, match="does not support audio generation"):
+        audio_module.generate_audio(SimpleNamespace(), processor, "prompt")

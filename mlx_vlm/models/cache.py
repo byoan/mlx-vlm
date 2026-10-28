@@ -340,13 +340,12 @@ class QuantizedKVCache(_BaseCache):
         prev = self.offset
 
         if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
-            el_per_int = 8 * mx.uint32.size // self.bits
             new_steps = (self.step + num_steps - 1) // self.step * self.step
             shape = (B, n_kv_heads, new_steps)
 
             def init_quant(dim):
                 return (
-                    mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
+                    mx.zeros((*shape, dim * self.bits // 32), dtype=mx.uint32),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                 )
@@ -803,7 +802,14 @@ class RotatingKVCache(_BaseCache):
             window_size = window_size or self.max_size
             offset = min(self.max_size - 1, self.offset)
             if offset + N > window_size or return_array:
-                return create_causal_mask(N, offset, window_size=window_size)
+                if self.keep == 0 or window_size != self.max_size:
+                    return create_causal_mask(N, offset, window_size=window_size)
+                # The retained prefix shares the cache budget with recent tokens.
+                rinds = mx.arange(offset + N)[None]
+                linds = mx.arange(offset, offset + N)[:, None]
+                return (linds >= rinds) & (
+                    (rinds < self.keep) | (linds < rinds + window_size - self.keep)
+                )
             else:
                 return "causal"
         else:
@@ -1667,7 +1673,7 @@ class BatchKVCache(_BaseCache):
             self._right_padding = self._right_padding[batch_indices]
 
         # Shift left to reduce padding
-        min_left_pad = self.left_padding.min().item()
+        min_left_pad = min(self.left_padding.min().item(), self._idx)
         if min_left_pad > 0:
             if self.keys is not None:
                 self.keys = self.keys[..., min_left_pad:, :]
@@ -2408,7 +2414,6 @@ class BatchQuantizedKVCache(_BaseCache):
         B, n_kv_heads, num_steps, k_head_dim = keys.shape
         v_head_dim = values.shape[-1]
         prev = self._idx
-        el_per_int = 8 * mx.uint32.size // self.bits
 
         if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
             new_steps = (self.step + num_steps - 1) // self.step * self.step
@@ -2416,7 +2421,7 @@ class BatchQuantizedKVCache(_BaseCache):
 
             def _init(dim):
                 return (
-                    mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
+                    mx.zeros((*shape, dim * self.bits // 32), dtype=mx.uint32),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                 )
@@ -2486,7 +2491,7 @@ class BatchQuantizedKVCache(_BaseCache):
         if self._right_padding is not None:
             self._right_padding = self._right_padding[batch_indices]
 
-        min_lp = self.left_padding.min().item()
+        min_lp = min(self.left_padding.min().item(), self._idx)
         if min_lp > 0:
             if self.keys is not None:
                 self.keys = tuple(k[..., min_lp:, :] for k in self.keys)

@@ -1,7 +1,9 @@
 {
   "modules": {
+    "flint": ["flint", "FlintProcessor"],
     "aya_vision": ["aya_vision", "AyaVisionProcessor"],
     "deepseek": ["deepseek_v4", "DeepseekV4Processor"],
+    "deepseek41": ["deepseek_v41", "DeepseekV41Processor"],
     "diffusion": ["diffusion_gemma", "DiffusionGemma4Processor"],
     "dots_ocr": ["dots_ocr", "DotsVLProcessor"],
     "ernie": ["ernie4_5_moe_vl", "Ernie4_5_VLProcessor"],
@@ -32,6 +34,9 @@
     "smolvlm": ["smolvlm", "SmolVLMProcessor"],
     "step3p7": ["step3p7", "Step3VLProcessor"],
     "ocr": ["unlimited_ocr.processing_unlimitedocr", "UnlimitedOCRProcessor"],
+    "nemotron_parse_v3_5": [
+      "nemotron_parse_v3_5.processing_nemotron_parse_v3_5", null
+    ],
     "nemotron": [
       "nemotron_h_nano_omni.processing_nemotron_h_nano_omni",
       "NemotronHNanoOmniProcessor"
@@ -108,6 +113,8 @@
     "ernie4_5_moe_vl": {"class": "Ernie4_5_VLProcessor"}
   },
   "routes": [
+    ["flint", "flint.processing_flint", "FlintProcessor"],
+    ["embedding_gemma2", "embedding_gemma2.processing_embedding_gemma2", "EmbeddingGemma2Processor"],
     ["internvl_chat", "internvl_chat", "InternVLChatProcessor"],
     ["molmo", "molmo.processing_molmo", "MolmoProcessor"],
     ["kimi_vl", "kimi_vl.processing_kimi_vl", "KimiVLProcessor"],
@@ -116,7 +123,9 @@
     ["hunyuan_vl", "hunyuan_vl.processing_hunyuan_vl", "HunYuanVLProcessor"],
     ["ernie4_5_moe_vl", "ernie4_5_moe_vl", "Ernie4_5_VLProcessor"],
     ["qwen4_exp", "qwen4_exp", "Qwen3VLProcessor"],
-    ["prism_hadamard_qwen35", "prism_hadamard_qwen35", "Qwen3VLProcessor"]
+    ["mimo_v2", "mimo_v2.processing", "MiMoV2Processor"],
+    ["prism_hadamard_qwen35", "prism_hadamard_qwen35", "Qwen3VLProcessor"],
+    ["deepseek_v41", "deepseek_v41.processing_deepseek_v41", "DeepseekV41Processor"]
   ],
   "cleanup": [
     ["glm4v_moe", "<|begin_of_box|>", "<|end_of_box|>"],

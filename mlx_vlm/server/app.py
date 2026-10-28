@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
-from typing import Annotated, List, Optional, Tuple
+from typing import Annotated, List, Literal, Optional, Tuple
 
 import mlx.core as mx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -21,6 +21,7 @@ from starlette.requests import HTTPConnection
 from .. import apc as _apc
 from ..generate.edit_image import load_image_edit_model
 from ..generate.image import is_image_generation_model, load_image_generation_model
+from ..generate.image_defaults import ImageSamplingDefaults, resolve_image_defaults
 from ..reranker import RerankerKind, reranker_kind
 from ..structured import build_json_schema_logits_processor
 from ..tools import _infer_tool_parser_from_processor
@@ -29,6 +30,7 @@ from ..vision_cache import VisionFeatureCache
 from . import request_normalization as _request_normalization
 from .anthropic import register_routes as register_anthropic_routes
 from .audio import register_routes as register_audio_routes
+from .decisions import register_routes as register_decision_routes
 from .embeddings import register_routes as register_embeddings_routes
 from .generation import (
     GenerationArguments,
@@ -85,21 +87,11 @@ def _require_management_api_key(request: HTTPConnection) -> None:
 
 def _cache_group_for_cache(cache: dict) -> str:
     model_kind = cache.get("model_kind")
-    if model_kind == "image_generation":
-        return "image_generation"
-    if model_kind == "image_edit":
-        return "image_edit"
     if model_kind == "audio_tts":
         return "tts"
     if model_kind == "audio_stt":
         return "stt"
-    if model_kind == "audio":
-        return "audio"
-    if model_kind == "embedding":
-        return "embedding"
-    if model_kind == "reranker":
-        return "reranker"
-    return "text_generation"
+    return model_kind or "text_generation"
 
 
 def _model_info(model_id: str, created: int, *, loaded: bool = False) -> dict:
@@ -451,6 +443,12 @@ async def lifespan(app):
             "reranker",
             "reranker model",
         ),
+        (
+            os.environ.pop("MLX_VLM_PRELOAD_DECISION_MODEL", None),
+            None,
+            "decision",
+            "decision model",
+        ),
     )
     runtime.preload_failures.clear()
     for preload_model_path, preload_adapter_path, model_kind, label in preload_models:
@@ -552,13 +550,24 @@ def _unload_model_cache_group(cache_group: str) -> bool:
         cache["vision_cache"].clear()
 
     registry.pop(cache_group)
+    from .compaction import chat_cache
+
+    chat_cache.clear()
+    cache.clear()
+    del response_generator, apc_manager
     gc.collect()
     mx.clear_cache()
     return True
 
 
 def _audio_model_kind(model_kind: str) -> bool:
-    return model_kind in ("audio", "audio_tts", "audio_stt")
+    return model_kind in (
+        "audio",
+        "audio_tts",
+        "audio_stt",
+        "audio_diarization",
+        "audio_speaker_embedding",
+    )
 
 
 def _audio_cache_group(model_kind: str) -> str:
@@ -566,6 +575,8 @@ def _audio_cache_group(model_kind: str) -> str:
         return "tts"
     if model_kind == "audio_stt":
         return "stt"
+    if model_kind in ("audio_diarization", "audio_speaker_embedding"):
+        return model_kind
     return "audio"
 
 
@@ -574,6 +585,7 @@ def get_cached_model(
     adapter_path=_INHERIT_ADAPTER,
     *,
     model_kind: str = "auto",
+    revision: str | None = None,
 ):
     """
     Factory function to get or load the appropriate model resources from cache or by loading.
@@ -583,6 +595,7 @@ def get_cached_model(
     load_as_audio = _audio_model_kind(model_kind)
     load_as_embedding = model_kind == "embedding"
     load_as_reranker = model_kind == "reranker"
+    load_as_decision = model_kind == "decision"
     load_as_image = model_kind == "image_generation" or (
         model_kind == "auto" and is_image_generation_model(model_path)
     )
@@ -598,6 +611,9 @@ def get_cached_model(
     elif load_as_reranker:
         cache_group = "reranker"
         effective_model_kind = "reranker"
+    elif load_as_decision:
+        cache_group = "decision"
+        effective_model_kind = "decision"
     elif load_as_image:
         cache_group = "image_generation"
         effective_model_kind = "image_generation"
@@ -617,6 +633,8 @@ def get_cached_model(
         effective_model_kind,
         runtime.config.fingerprint(kinds={effective_model_kind}),
     )
+    if revision is not None:
+        cache_key += (revision,)
     cached_cache = registry.for_kind(cache_group)
 
     # Return from cache if already loaded and matches the requested paths
@@ -712,9 +730,14 @@ def get_cached_model(
             )
         logger.info("Loading audio model: %s", model_path)
         try:
-            model = _server_package_attr("load_audio_model", load_audio_model)(
-                model_path
-            )
+            if model_kind in ("audio_diarization", "audio_speaker_embedding"):
+                from .audio_speakers import load_speaker_model
+
+                model = load_speaker_model(model_path, model_kind, revision)
+            else:
+                model = _server_package_attr("load_audio_model", load_audio_model)(
+                    model_path
+                )
         except RepositoryNotFoundError as e:
             raise HTTPException(
                 status_code=404,
@@ -747,6 +770,42 @@ def get_cached_model(
         }
         registry.set(cache_group, cache)
         return model, None, config
+
+    if load_as_decision:
+        from ..utils import load
+
+        if adapter_path is not None:
+            raise HTTPException(
+                status_code=400, detail="Decision adapters are not supported"
+            )
+        try:
+            model, processor = load(model_path)
+            if not getattr(model, "decision_types", ()):
+                raise ValueError("This model does not support decision prediction")
+        except RepositoryNotFoundError as error:
+            raise HTTPException(
+                status_code=404, detail=f"Model not found: {model_path}"
+            ) from error
+        except (FileNotFoundError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except Exception as error:
+            raise HTTPException(
+                status_code=500, detail=f"Failed to load decision model: {error}"
+            ) from error
+        config = model.config
+        registry.set(
+            cache_group,
+            {
+                "cache_key": cache_key,
+                "model_path": model_path,
+                "adapter_path": None,
+                "model": model,
+                "processor": processor,
+                "config": config,
+                "model_kind": "decision",
+            },
+        )
+        return model, processor, config
 
     if load_as_embedding:
         if adapter_path is not None:
@@ -905,8 +964,8 @@ def get_cached_model(
         quantized_kv_start=quantized_kv_start,
         top_logprobs_k=get_top_logprobs_k(),
         apc_manager=runtime.apc_manager,
-        draft_model_path=cfg.spec_draft_model,
-        draft_kind=cfg.spec_draft_kind,
+        draft_model_path=cfg.draft_model,
+        draft_kind=cfg.draft_kind,
     )
     try:
         model, processor, config = response_generator.wait_until_ready()
@@ -964,7 +1023,7 @@ def unload_model_sync():
             unloaded_any = True
 
     registry = _model_cache_registry()
-    for cache_group, _ in list(registry.items()):
+    for cache_group in [key for key, _ in registry.items()]:
         unloaded_any = _unload_model_cache_group(cache_group) or unloaded_any
 
     runtime.response_generator = None
@@ -1007,6 +1066,7 @@ register_anthropic_routes(inference_router, _protocol_deps)
 register_openai_routes(inference_router, _protocol_deps)
 register_audio_routes(inference_router, _protocol_deps)
 register_realtime_routes(inference_router, _protocol_deps)
+register_decision_routes(inference_router, _protocol_deps)
 register_embeddings_routes(inference_router, _protocol_deps)
 register_reranking_routes(inference_router, _protocol_deps)
 
@@ -1059,6 +1119,23 @@ def models_endpoint(
         "object": "list",
         "data": sorted(models.values(), key=lambda model: model["id"].lower()),
     }
+
+
+@inference_router.get("/images/defaults", response_model=ImageSamplingDefaults)
+@inference_router.get(
+    "/v1/images/defaults", response_model=ImageSamplingDefaults, include_in_schema=False
+)
+def image_defaults_endpoint(
+    model: Annotated[str, Query(min_length=1)],
+    task: Literal["generate", "edit"] = "generate",
+):
+    """Resolve sampling defaults using metadata only, without loading weights."""
+    try:
+        return resolve_image_defaults(model, task=task)
+    except NotImplementedError as error:
+        raise HTTPException(status_code=501, detail=str(error)) from error
+    except (ValueError, FileNotFoundError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 app.include_router(inference_router)

@@ -15,6 +15,7 @@ from ..models.diffusion_visualizer import (
     display_width,
     escape_carriage_returns,
 )
+from ..sample_utils import clamp_temperature
 from ..tokenizer_utils import make_streaming_detokenizer
 from .common import (
     DEFAULT_DIFFUSION_MAX_DENOISING_STEPS,
@@ -363,6 +364,7 @@ def _diffusion_sample_canvas(
     dtype,
     temperature: float,
 ) -> mx.array:
+    temperature = clamp_temperature(temperature)
     logits = processed_logits.astype(mx.float32)
     if temperature <= 0:
         return mx.argmax(logits, axis=-1).astype(dtype)
@@ -706,7 +708,9 @@ def stream_diffusion_generate(
                     media_token_ids,
                 ),
             )
-            checkpoint_lengths = apc.checkpoint_lengths(full_token_ids, media_token_ids)
+            checkpoint_lengths = apc.checkpoint_lengths(
+                full_token_ids, media_token_ids, extra_hash=int(apc_extra_hash or 0)
+            )
             if apc_hit is not None:
                 cached_tokens = int(apc_hit.get("prefix_len", 0) or 0)
 

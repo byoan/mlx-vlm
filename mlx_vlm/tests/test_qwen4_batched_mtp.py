@@ -232,6 +232,20 @@ def test_cohort_prefill_and_generation_match_singleton_scheduler(
         )
         canceled = False
         results = {uid: [] for uid in uids}
+        released_offsets = {}
+        if scenario == "limits" and limit > 1:
+            from mlx_vlm.generate.ar import SpeculativeGenerationBatch
+
+            release = SpeculativeGenerationBatch._release
+
+            def record_release(batch):
+                # Finished batches drop their cache; record it before release.
+                cache = batch.prompt_cache[lm.model.fa_idx]
+                for slot, uid in enumerate(batch._all_uids):
+                    released_offsets[uid] = cache.extract(slot).offset
+                release(batch)
+
+            monkeypatch.setattr(SpeculativeGenerationBatch, "_release", record_release)
         while gen.has_work:
             _, responses = gen.next()
             if limit > 1 and not canceled:
@@ -247,13 +261,11 @@ def test_cohort_prefill_and_generation_match_singleton_scheduler(
                 if r.token is not None:
                     results[r.uid].append(r.token)
         if scenario == "limits" and limit > 1:
-            cache = gen._generation_batch.prompt_cache[lm.model.fa_idx]
-            for slot, uid in enumerate(gen._generation_batch._all_uids):
+            assert gen._generation_batch.prompt_cache == []
+            assert set(released_offsets) == set(uids)
+            for uid, offset in released_offsets.items():
                 original = indices[uids.index(uid)]
-                assert (
-                    cache.extract(slot).offset
-                    == len(prompts[original]) + len(results[uid]) - 1
-                )
+                assert offset == len(prompts[original]) + len(results[uid]) - 1
         if manager is not None and 0 in indices:
             assert manager.stats.exact_hits > 0
         gen.close()

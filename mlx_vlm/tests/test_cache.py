@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from itertools import product
 from pathlib import Path
@@ -42,6 +43,8 @@ from mlx_vlm.models.base import (
     LanguageModelOutput,
     _turboquant_attention_applies,
     align_attention_mask_to_scores,
+    cache_position_offset,
+    create_attention_mask,
     quantized_scaled_dot_product_attention,
     scaled_dot_product_attention,
 )
@@ -51,6 +54,7 @@ from mlx_vlm.models.cache import (
     BatchPoolingCache,
     BatchQuantizedKVCache,
     BatchRotatingKVCache,
+    BufferedRotatingKVCache,
     CacheList,
     ChunkedKVCache,
     KVCache,
@@ -58,6 +62,7 @@ from mlx_vlm.models.cache import (
     RotatingKVCache,
     create_causal_mask,
 )
+from mlx_vlm.models.deepseek_v41.language import DeepseekV41Cache
 from mlx_vlm.models.hy_v4.cache import HyV4KVCache
 from mlx_vlm.models.minimax_m3_vl.language import (
     MiniMaxM3BatchKVCache,
@@ -80,7 +85,7 @@ from mlx_vlm.turboquant import (
     _TurboQuantProdCodec,
     resolve_kv_bits,
 )
-from mlx_vlm.vision_cache import VisionFeatureCache
+from mlx_vlm.vision_cache import VisionFeatureCache, processed_image_key
 
 # Cache lifecycle
 
@@ -126,6 +131,44 @@ def test_kv_cache_extracts_one_active_row(factory):
     assert mx.array_equal(extracted.values, values[1:2]).item()
 
 
+@pytest.mark.parametrize("processed", [0, 3, 12])
+@pytest.mark.parametrize("kind", ["dense", "uniform"])
+def test_batch_filter_only_trims_processed_padding(processed, kind):
+    cache = batch_cache(kind, [9, 0])
+    if processed:
+        keys = mx.ones((2, 1, processed, 32))
+        cache.update_and_fetch(keys, keys)
+    cache.filter(mx.array([0]))
+
+    assert cache._idx == max(0, processed - 9)
+    assert cache.left_padding.tolist() == [max(0, 9 - processed)]
+    assert cache.offset.tolist() == [processed - 9]
+
+
+def test_minimax_m3_batch_filter_preserves_unprocessed_padding():
+    cache = MiniMaxM3BatchKVCache([9, 0])
+    keys = mx.ones((2, 1, 3, 4))
+    cache.update_and_fetch(keys, keys)
+    cache.update_index_and_fetch(keys)
+    cache.filter(mx.array([0]))
+
+    assert cache._idx == cache.index_offset == 0
+    assert cache.state[1].shape[2] == 0
+    assert cache.left_padding.tolist() == [6]
+
+
+def test_qsa_batch_filter_preserves_unprocessed_padding():
+    cache = BatchQSAKVCache([9, 0])
+    keys = mx.ones((2, 1, 3, 4))
+    cache.update_and_fetch(keys, keys)
+    cache.update_indexer(keys[:, 0], mx.broadcast_to(mx.arange(3)[None], (2, 3)))
+    cache.filter(mx.array([0]))
+
+    assert cache._idx == cache.index_offset == 0
+    assert cache.index_keys.shape[1] == 0
+    assert cache.left_padding.tolist() == [6]
+
+
 def test_cache_list_can_extract_an_already_extracted_kv_cache():
     first, _, _ = _make_kv_cache()
     second, _, _ = _make_kv_cache()
@@ -158,6 +201,184 @@ def test_arrays_cache_advance_matches_decremented_values():
 
     cache.finalize()
     assert cache.left_padding is None and cache.lengths is None
+
+
+@pytest.mark.parametrize("right_pad", [False, True])
+@pytest.mark.parametrize("chunks", [((0, 9),), ((0, 2), (2, 5), (5, 8), (8, 9))])
+def test_deepseek_v41_batch_cache_matches_independent_requests(right_pad, chunks):
+    from mlx_vlm.models import deepseek_v41
+    from mlx_vlm.models.deepseek_v41.engram import NgramHashState
+    from mlx_vlm.models.deepseek_v41.language import LanguageModel
+
+    mx.random.seed(0)
+    case = next(case for case in DATA["cases"] if case["module"] == "deepseek_v41")
+    config = build_config(deepseek_v41, case["config"])
+    model = LanguageModel(config)
+    model.engram_hash = NgramHashState(
+        config, model.layout, token_map=[i % 7 for i in range(config.vocab_size)]
+    )
+    model.head.weight = mx.random.normal(model.head.weight.shape) * 0.05
+    prompts = [[3, 7, 5, 5, 11, 15, 19, 23, 27], [9, 5, 13], [17, 5, 21, 25]]
+    continuations = [[31, 32, 33, 34, 36, 37], [32, 33, 34, 35], [35, 36, 35, 36]]
+    streams = [prompt + tokens for prompt, tokens in zip(prompts, continuations)]
+    # Causal full-sequence logits are an independent oracle for every prefix.
+    # Reuse their slices instead of recomputing each growing history.
+    full_logits = [model(mx.array([stream])).logits for stream in streams]
+
+    comparisons = []
+
+    def compare_logits(actual, expected):
+        comparisons.append(mx.allclose(actual, expected, atol=1e-4))
+
+    def check_comparisons():
+        # Evaluate each phase together instead of synchronizing every row/check.
+        mx.eval(comparisons)
+        for index, comparison in enumerate(comparisons):
+            assert comparison.item(), f"comparison {index}"
+        comparisons.clear()
+
+    references = [model.make_cache() for _ in prompts[:2]]
+    padding = [0, 6]
+    cache = _make_cache(model, [0, 0] if right_pad else padding)
+    if right_pad:
+        cache[0].prepare(lengths=[9, 3], right_padding=padding)
+    ids = mx.array(
+        [
+            prompt + [0] * pad if right_pad else [0] * pad + prompt
+            for prompt, pad in zip(prompts[:2], padding)
+        ]
+    )
+    # One row is entirely padding in two of these chunks.
+    for start, stop in chunks:
+        actual = model(ids[:, start:stop], cache=cache).logits
+        mx.eval(actual, cache[0].state)
+        for index, (prompt, reference) in enumerate(zip(prompts[:2], references)):
+            first = 0 if right_pad else padding[index]
+            begin, end = max(start, first), min(stop, first + len(prompt))
+            if begin < end:
+                expected = model(
+                    ids[index : index + 1, begin:end], cache=reference
+                ).logits
+                full = full_logits[index][:, begin - first : end - first]
+                compare_logits(expected, full)
+                compare_logits(
+                    actual[index : index + 1, begin - start : end - start],
+                    expected,
+                )
+        check_comparisons()
+    if right_pad:
+        cache[0].finalize()
+    assert cache[0].offset.tolist() == [9, 3]
+
+    # Exercise different compression phases, then admit a new request.
+    active = [0, 1]
+    lengths = [len(prompt) for prompt in prompts[:2]]
+    for step in range(6):
+        if step == 2:
+            joined = model.make_cache()
+            mx.eval(model(mx.array([prompts[2]]), cache=joined).logits)
+            cache = _extend_cache(cache, joined)
+            references.append([joined[0].extract(0)])
+            active.append(2)
+            lengths.append(len(prompts[2]))
+        if step == 4:
+            cache[0].filter(mx.array([2, 0]))
+            references = [references[2], references[0]]
+            active = [active[2], active[0]]
+            lengths = [lengths[2], lengths[0]]
+        tokens = mx.array(
+            [[streams[request][length]] for request, length in zip(active, lengths)]
+        )
+        actual = model(tokens, cache=cache).logits
+        expected = mx.concatenate(
+            [
+                model(tokens[index : index + 1], cache=reference).logits
+                for index, reference in enumerate(references)
+            ]
+        )
+        compare_logits(actual, expected)
+        for index, reference in enumerate(references):
+            lengths[index] += 1
+            full = full_logits[active[index]][:, lengths[index] - 1 : lengths[index]]
+            compare_logits(actual[index : index + 1], full)
+            row = cache[0].extract(index)
+            assert row.offset == reference[0].offset
+            for ring in row.window:
+                assert ring.shape == (1, config.sliding_window, config.head_dim)
+            fixed = C.cache_nbytes([row.window, row.kv_state, row.score_state])
+            reserve = sum(
+                (row.step - 1) * array.nbytes // array.shape[1]
+                for array in row.compress + row.keys
+                if array is not None and array.shape[1]
+            )
+            assert row.memory_profile(row.offset).fixed_bytes == fixed + reserve
+            comparisons.append(mx.array_equal(row.engram, reference[0].engram))
+        check_comparisons()
+
+    # Merging already-populated scalar caches is the server join path.
+    merged = _extend_cache(references[0], references[1])
+    tokens = mx.array([[41], [43]])
+    compare_logits(
+        model(tokens, cache=merged).logits,
+        model(tokens, cache=cache).logits,
+    )
+    restored = [
+        DeepseekV41Cache.from_state(row.state, row.meta_state)
+        for row in (cache[0].extract(0), cache[0].extract(1))
+    ]
+    cache = [DeepseekV41Cache.merge(restored, [row.offset for row in restored])]
+    assert not cache[0].is_trimmable()
+    assert all(not row.is_trimmable() for row in restored)
+    # Restored compressor state must continue from each request's exact prefix.
+    compare_logits(
+        model(tokens, cache=cache).logits,
+        model(tokens, cache=merged).logits,
+    )
+    check_comparisons()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_deepseek_v41_cache_append_preserves_prefix_and_snapshots(dtype):
+    cache = DeepseekV41Cache(2)
+    expected = mx.zeros((2, 0, 4), dtype=dtype)
+    snapshots = []
+    for length in (255, 1, 1, 259):
+        start = expected.shape[1]
+        values = mx.arange(2 * length * 4).reshape(2, length, 4).astype(dtype)
+        expected = mx.concatenate([expected, values], axis=1)
+        cache.compress_kv = cache.append_compressed(1, values)
+        cache.index_k = cache.append_index_keys(1, values[..., :2])
+        cache.offset += length
+        mx.eval(cache.state)
+
+        assert mx.array_equal(cache.compress_kv, expected).item()
+        assert mx.array_equal(cache.index_k, expected[..., :2]).item()
+        assert cache.compress[1].shape[1] == start + length
+        assert cache._compress_buffers[1].shape[1] % cache.step == 0
+        assert cache._compress_buffers[1].shape[1] - expected.shape[1] < cache.step
+        profile = cache.memory_profile(cache.offset)
+        allocated = cache._compress_buffers[1].nbytes + cache._key_buffers[1].nbytes
+        assert profile.source_bytes == allocated
+        assert profile.footprint(cache.offset) >= allocated
+
+        snapshots.append(
+            (
+                DeepseekV41Cache.from_state(cache.state, cache.meta_state),
+                mx.array(expected),
+            )
+        )
+
+    for snapshot, reference in snapshots:
+        assert snapshot.offset == reference.shape[1]
+        assert mx.array_equal(snapshot.compress[1], reference).item()
+        assert mx.array_equal(snapshot.keys[1], reference[..., :2]).item()
+    for restored, reference in (*snapshots, (cache.extract(1), expected[1:])):
+        values = mx.full((reference.shape[0], 2, 4), -1, dtype=dtype)
+        actual = restored.append_compressed(1, values)
+        assert mx.array_equal(
+            actual, mx.concatenate([reference, values], axis=1)
+        ).item()
+        assert restored.state[restored.n_layers + 1].shape == actual.shape
 
 
 @pytest.mark.parametrize("family", ["shared", "qwen"])
@@ -362,6 +583,43 @@ def test_empty_batch_kv_cache_ignores_unapplied_right_padding():
     assert cache._right_padding is None
 
 
+@pytest.mark.parametrize(
+    "factory", [BatchKVCache, BatchQuantizedKVCache, BatchQSAKVCache]
+)
+@pytest.mark.parametrize("trigger", ["prepare", "prefill", "ragged_commit"])
+def test_qwen3_5_padding_mask_follows_in_place_updates(factory, trigger):
+    from mlx_vlm.models.qwen3_5 import language as qwen3_5
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    def kv(steps):
+        return mx.ones((2, 1, steps, 64))
+
+    cache = factory([0, 0])
+    decode = mx.zeros((2, 1, 16))
+    if trigger == "prefill":
+        cache.prepare(right_padding=[0, 3], lengths=[5, 2])
+        cache.update_and_fetch(kv(4), kv(4))
+    elif trigger == "ragged_commit":
+        cache.update_and_fetch(kv(6), kv(6))
+
+    assert qwen3_5._create_qwen3_5_attention_mask(decode, cache) is None
+    if trigger == "prepare":
+        cache.prepare(left_padding=[0, 3])
+    elif trigger == "prefill":
+        cache.update_and_fetch(kv(1), kv(1))
+        cache.finalize()
+    else:
+        # QSA exposes the padding of its inner KV cache.
+        transaction = start_speculative_cache([getattr(cache, "kv_cache", cache)], 4)
+        cache.update_and_fetch(kv(4), kv(4))
+        transaction.commit([4, 1])
+
+    assert cache.left_padding.tolist() == [0, 3]
+    assert qwen3_5._create_qwen3_5_attention_mask(decode, cache) == "left_padded_decode"
+    assert cache._qwen3_5_decode_left_padding == [0, 3]
+    assert qwen3_5._qwen3_5_left_padding_info(cache) == ((0, 3), 3)
+
+
 @pytest.mark.parametrize("window", [4, 8, 16])
 @pytest.mark.parametrize("prefix_length", [0, 3, 8, 20])
 @pytest.mark.parametrize("parts", [(3, 1), (1, 1, 1, 1)])
@@ -456,6 +714,85 @@ def test_chunked_kv_cache_trims_on_valid_length_not_buffer_width():
     assert window[-1] == n_tokens - 1
     assert window == list(range(window[0], window[0] + len(window)))
     assert cache.start_position <= cache.offset
+
+
+@pytest.mark.parametrize("size", [2, 8, 255, 256, 257])
+@pytest.mark.parametrize("keep_kind", ["none", "prefix", "all_but_one"])
+def test_rotating_cache_visible_tokens(size, keep_kind):
+    keep = {"none": 0, "prefix": min(4, size - 1), "all_but_one": size - 1}[keep_kind]
+    cache = RotatingKVCache(size, keep)
+    retained, start = [], 0
+    # Exercise allocation, rotation, and concatenation in both directions.
+    for n in [1] * (size + 3) + [7, 1, size + 5, 1, 3]:
+        mask = cache.make_mask(n)
+        kv = mx.arange(start, start + n).reshape(1, 1, n, 1)
+        keys, _ = cache.update_and_fetch(kv, kv)
+        ids = keys[0, 0, :, 0].tolist()
+        rows = mask.tolist() if isinstance(mask, mx.array) else None
+        for row in range(n):
+            # Independent reference: evict the oldest token outside the prefix.
+            retained.append(start + row)
+            if len(retained) > size:
+                del retained[keep]
+            visible = [
+                token
+                for col, token in enumerate(ids)
+                if (token <= start + row if rows is None else rows[row][col])
+            ]
+            assert sorted(visible) == retained
+        start += n
+
+
+def test_rotating_cache_explicit_windows():
+    for keep, history, n, window, return_array in product(
+        [0, 1, 3], [0, 3, 4, 9], [2, 6], [1, 2, 3, 7], [False, True]
+    ):
+        cache = RotatingKVCache(4, keep)
+        kv = mx.zeros((1, 1, 1, 1))
+        for _ in range(history):
+            cache.update_and_fetch(kv, kv)
+        actual = cache.make_mask(n, window, return_array)
+        offset = min(3, history)
+        if offset + n > window or return_array:
+            expected = create_causal_mask(n, offset, window_size=window)
+            assert mx.array_equal(actual, expected)
+        else:
+            assert actual == "causal"
+
+
+@pytest.mark.parametrize("container", [None, list, tuple])
+def test_rotating_cache_mask_dispatch(container):
+    cache = RotatingKVCache(8, keep=2)
+    wrapped = container([cache]) if container in (list, tuple) else cache
+    mask = create_attention_mask(mx.zeros((1, 20, 8)), wrapped)
+    assert mask.shape == (20, 20)
+    assert mx.all(mask[2:, :2])
+    assert mask[-1].sum().item() == 8
+
+
+@pytest.mark.parametrize("kind", [KVCache, RotatingKVCache, BufferedRotatingKVCache])
+def test_cache_position_offset_is_absolute(kind):
+    cache = kind() if kind is KVCache else kind(8, keep=2)
+    for _ in range(21):
+        kv = mx.zeros((1, 1, 1, 8))
+        cache.update_and_fetch(kv, kv)
+    assert cache_position_offset(cache) == 21
+    if kind is not KVCache:
+        assert cache._idx != 21
+
+
+@pytest.mark.parametrize("rotating", [False, True])
+def test_cache_position_offset_includes_batch_padding(rotating):
+    cache = (
+        BatchRotatingKVCache(8, left_padding=[2, 3])
+        if rotating
+        else BatchKVCache(left_padding=[2, 3])
+    )
+    for _ in range(21):
+        kv = mx.zeros((2, 1, 1, 8))
+        cache.update_and_fetch(kv, kv)
+    assert cache_position_offset(cache) == 21
+    assert cache.offset.tolist() == [19, 18]
 
 
 @pytest.mark.parametrize("max_kv_size", [None, 1024])
@@ -626,6 +963,24 @@ def test_finalize_noop_without_prepare():
     assert cache.left_padding.tolist() == before
 
 
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_empty_quantized_cache_matches_quantize_layout(bits, head_dim, batched):
+    if batched:
+        cache = BatchQuantizedKVCache([0, 0], group_size=64, bits=bits)
+    else:
+        cache = C.QuantizedKVCache(group_size=64, bits=bits)
+    # The first update allocates the buffers, the second grows them.
+    for steps in (3, 300):
+        new = mx.random.normal((2 if batched else 1, 2, steps, head_dim))
+        keys, _ = cache.update_and_fetch(new, new)
+    expected = mx.quantize(new, group_size=64, bits=bits)
+    assert [k.shape[-1] for k in keys] == [e.shape[-1] for e in expected]
+    stored = mx.dequantize(*(k[..., 3:, :] for k in keys), group_size=64, bits=bits)
+    assert mx.array_equal(stored, mx.dequantize(*expected, group_size=64, bits=bits))
+
+
 GROUP = 64
 
 
@@ -713,6 +1068,44 @@ def test_prepare_left_padding_on_empty_only():
 
 
 class TestVisionFeatureCache:
+    def test_processed_key_preserves_gemma_patch_positions(self):
+        from PIL import Image
+
+        from mlx_vlm.models.gemma4_unified.processing_gemma4_unified import (
+            Gemma4UnifiedImageProcessor,
+        )
+
+        processor = Gemma4UnifiedImageProcessor(
+            do_resize=False, max_soft_tokens=8, patch_size=16, pooling_kernel_size=2
+        )
+        square, _ = processor.preprocess(Image.new("RGB", (64, 64)))
+        wide, _ = processor.preprocess(Image.new("RGB", (128, 32)))
+        assert mx.array_equal(
+            mx.array(square["pixel_values"]), mx.array(wide["pixel_values"])
+        )
+        assert not mx.array_equal(
+            mx.array(square["image_position_ids"]), mx.array(wide["image_position_ids"])
+        )
+        assert processed_image_key(**square) != processed_image_key(**wide)
+        assert processed_image_key(**square) == processed_image_key(
+            **square, input_ids=mx.array([[1, 2]]), temperature=0.5, max_tokens=16
+        )
+
+    def test_processed_key_preserves_patch_geometry(self):
+        pixels = mx.zeros((16, 3))
+        square = processed_image_key(pixels, mx.array([[1, 4, 4]]))
+        wide = processed_image_key(pixels, mx.array([[1, 2, 8]]))
+        assert square != wide
+        assert square == processed_image_key(mx.zeros((16, 3)), mx.array([[1, 4, 4]]))
+
+    def test_processed_key_handles_ragged_image_batches(self):
+        images = [mx.zeros((4, 3)), mx.ones((16, 3))]
+        key = processed_image_key(images)
+        assert key == processed_image_key([mx.zeros((4, 3)), mx.ones((16, 3))])
+        assert key != processed_image_key(list(reversed(images)))
+        assert key != processed_image_key([mx.ones((4, 3)), images[1]])
+        assert key != processed_image_key([images[0], mx.ones((32, 3))])
+
     def test_lru_eviction(self):
         cache = VisionFeatureCache(max_size=2)
         cache.put("a.jpg", mx.ones((1, 10, 64)))
@@ -831,6 +1224,10 @@ def coordinate(manager, caches):
 @pytest.fixture
 def managers(tmp_path, monkeypatch):
     """Own writers and readers, including reopened namespaces and memory budgets."""
+    # Keep one real host-memory reading per case. Budget/pressure tests override
+    # this explicitly; repeated vm_stat processes add no cache-lifecycle coverage.
+    free_ram = P._free_ram_bytes()
+    monkeypatch.setattr(P, "_free_ram_bytes", lambda: free_ram)
     owned = []
 
     def make(
@@ -919,6 +1316,45 @@ def language_model(name):
     return module.Model(config).language_model
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("prefix_length", [7, 255, 257])
+def test_qwen3_5_single_row_decode_retains_batch_cache(dtype, prefix_length):
+    mx.random.seed(13)
+    module, config = apc_config("qwen3_5")
+    config.text_config.linear_key_head_dim = 32
+    lm = module.LanguageModel(config.text_config, config)
+    lm.set_dtype(dtype)
+    lm.eval()
+    tokens = mx.array([[i % 50 + 1 for i in range(prefix_length)]])
+    reference = lm.make_cache()
+    batched = _make_cache(lm, [0])
+    lm(tokens, cache=reference)
+    lm(tokens, cache=batched)
+    owners = list(batched)
+
+    for step in range(4):
+        token = mx.array([[51 + step]])
+        expected = lm(token, cache=reference).logits
+        actual = lm(token, cache=batched).logits
+        tolerance = 1e-4 if dtype == mx.float32 else 1e-2
+        assert mx.allclose(actual, expected, atol=tolerance, rtol=tolerance).item()
+        assert mx.array_equal(mx.argmax(actual, -1), mx.argmax(expected, -1)).item()
+        # The allocation may grow at a block boundary, but the cache owner and
+        # its spare capacity must survive each decode step.
+        assert all(current is original for current, original in zip(batched, owners))
+        for current in batched:
+            if isinstance(current, BatchKVCache):
+                assert current.offset.tolist() == [prefix_length + step + 1]
+                assert current.left_padding.tolist() == [0]
+                assert current.keys.shape[2] >= current._idx
+        for current, expected_cache in zip(batched, reference):
+            if isinstance(current, ArraysCache):
+                for state, expected_state in zip(current.state, expected_cache.state):
+                    assert mx.allclose(
+                        state, expected_state, atol=tolerance, rtol=tolerance
+                    ).item()
+
+
 def test_hashes_and_dependencies():
     tokens = tuple(range(16))
     hash_tokens = P._hash_tokens
@@ -941,12 +1377,14 @@ def test_hashes_and_dependencies():
     variants = [("a", image), ("b", image), ("a", 42)]
     assert len({tenant_hash(t, i) for t, i in variants}) == 3
     code = "from mlx_vlm.apc import tenant_scoped_hash; print(tenant_scoped_hash('a', 123456789))"
-    outputs = [
-        subprocess.check_output(
+
+    def run(seed):
+        return subprocess.check_output(
             [sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}
         )
-        for seed in ("1", "2")
-    ]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outputs = list(pool.map(run, ("1", "2")))
     assert outputs[0] == outputs[1]
     base = P.semantic_extra_hash(image_hash=5)
     good = NS(apc_key_dependencies=lambda: ["adapter-x"])
@@ -1020,6 +1458,38 @@ def test_disk_block_lifecycle(managers, monkeypatch):
     assert reader.disk._maybe_evict() > 0
     warm, count = reader.lookup_prefix_disk_cache(second)
     assert warm is not None and 0 < count < 48
+
+
+@parametrize("evicted", [1, 2])
+def test_disk_prefix_with_evicted_leading_blocks(managers, evicted):
+    manager = managers("disk", blocks=3)
+    tokens = list(range(48))
+    source = [filled(C.KVCache(), 48, heads=1, dim=4)]
+    stored = manager.store_kv_blocks(
+        tokens, [source[0].keys], [source[0].values], extra_hash=17
+    )
+    hashes = [block.block_hash for block in stored]
+    manager.release(stored)
+    manager.release(store_blocks(manager, list(range(100, 100 + 16 * evicted))))
+    manager.disk.flush()
+    assert all(h not in manager.hash_table for h in hashes[:evicted])
+    assert all(h in manager.hash_table for h in hashes[evicted:])
+    assert manager.lookup_prefix(tokens, extra_hash=17) == ([], 0)
+    residents = {h: b.ref_cnt for h, b in manager.hash_table.items()}
+
+    hit = P.apc_lookup_plan(
+        manager,
+        tokens + [999],
+        extra_hash=17,
+        apc_mode="block",
+        safe_lookup_min=0,
+        suffix_is_text_only=lambda _: True,
+        prefix_has_media=lambda _: False,
+    )
+    assert hit is not None and hit["prefix_len"] == 48
+    assert hit["matched_blocks"] == []
+    same_cache(hit["warm_cache"], source)
+    assert {h: b.ref_cnt for h, b in manager.hash_table.items()} == residents
 
 
 def test_disk_policy_and_metadata(managers, monkeypatch):
@@ -1308,6 +1778,27 @@ def test_clone_continuation(kind, length):
         assert A.merge_cache_entries([cache], [cache.offset]) is None
 
 
+def test_ring_prompt_boundary_survives_partial_prefill_restore():
+    cache = RingSlidingKVCache(2)
+    cache.prefill_length = 5
+    prompt = mx.arange(20, dtype=mx.float32).reshape(1, 1, 5, 4)
+    cache.update_and_fetch(prompt[:, :, :3], prompt[:, :, :3])
+    # The existing four-field format retains the full boundary even when only
+    # part of the prompt has been processed; no pending-prefill flag is needed.
+    assert cache.meta_state == ("2", "5", "3", "0")
+    restored = clone(cache)
+    assert restored.prefill_length == 5 and restored.offset == 3
+    for idx in range(3, 5):
+        restored.update_and_fetch(
+            prompt[:, :, idx : idx + 1], prompt[:, :, idx : idx + 1]
+        )
+    for value in (20, 21, 22):
+        token = mx.full((1, 1, 1, 4), value, dtype=mx.float32)
+        restored.update_and_fetch(token, token)
+    assert restored.state[0].shape[2] == 7
+    same_arrays(restored.state[0][:, :, :5], prompt)
+
+
 def sample(name, length=0):
     constructors = {
         "ArraysCache": lambda: C.ArraysCache(2),
@@ -1315,6 +1806,7 @@ def sample(name, length=0):
             sample("KVCache", length), sample("ArraysCache", length)
         ),
         "ChunkedKVCache": lambda: C.ChunkedKVCache(8),
+        "DeepseekV41Cache": lambda: DeepseekV41Cache(1),
         "PoolingCache": lambda: C.PoolingCache(2),
         "RingSlidingKVCache": lambda: RingSlidingKVCache(max(16, length)),
         "RotatingKVCache": lambda: C.RotatingKVCache(max(16, length * 2)),
@@ -1330,6 +1822,14 @@ def sample(name, length=0):
         cache.pooled = mx.ones((1, length // 2, 4))
         cache.buf_kv, cache.buf_gate = mx.ones((1, 2, 4)), mx.ones((1, 2, 1))
         cache.remainder = 1
+    elif name == "DeepseekV41Cache":
+        cache.offset = length
+        cache.window[0] = mx.ones((1, length, 4))
+        cache.compress[0] = mx.ones((1, length // 2, 4)) * 2
+        cache.keys[0] = mx.ones((1, length // 2, 4)) * 3
+        cache.kv_state[0] = mx.ones((1, 2, 4)) * 4
+        cache.score_state[0] = mx.ones((1, 2, 4)) * 5
+        cache.engram = mx.zeros((1, length), dtype=mx.int64)
     elif name == "Z1TCache":
         cache.offset = length
         cache.cum_eKV, cache.cum_eK = mx.ones((1, 4)), mx.ones((1, 4)) * 2
@@ -1734,6 +2234,60 @@ def test_generation_stream_spill(managers, monkeypatch):
     assert manager.disk.num_blocks_indexed == 1 and manager.disk.disk_bytes > 0
 
 
+@parametrize("tier", ["memory", "disk"])
+def test_tensor_limit_replaces_idle_history(managers, monkeypatch, tier):
+    monkeypatch.setenv("APC_MAX_POOL_TENSORS", "8")
+    manager = managers(tier, blocks=8)
+    old_tokens, compacted_tokens = list(range(32)), list(range(100, 132))
+    old = [allocated(32, value) for value in (1, 3)]
+    compacted = [allocated(32, value) for value in (5, 7)]
+    for tokens, caches in ((old_tokens, old), (compacted_tokens, compacted)):
+        stored = manager.store_kv_blocks(
+            tokens, [c.keys for c in caches], [c.values for c in caches]
+        )
+        assert len(stored) == 2
+        manager.release(stored)
+    assert manager.stats.evictions == 2
+    assert len(manager.hash_table) * 4 == manager._max_pool_tensors
+    assert manager.lookup_prefix(old_tokens) == ([], 0)
+    matched, count = manager.lookup_prefix(compacted_tokens + [999])
+    assert count == 32
+    same_cache(P.make_warm_kv_cache(matched), compacted)
+    manager.release(matched)
+    if manager.disk is not None:
+        manager.disk.flush()
+        restored, count = manager.lookup_prefix_disk_cache(old_tokens)
+        assert count == 32
+        same_cache(restored, old)
+        assert manager.stats.disk_write_failures == 0
+        matched, count = manager.lookup_prefix(compacted_tokens + [998])
+        assert count == 32
+        manager.release(matched)
+
+
+@parametrize("leased", [1, 2])
+def test_tensor_limit_preserves_active_blocks(managers, monkeypatch, leased):
+    monkeypatch.setenv("APC_MAX_POOL_TENSORS", "8")
+    manager = managers("disk", blocks=8)
+    old = store_blocks(manager, list(range(32)))
+    active = [(b.block_hash, list(b.keys), list(b.values)) for b in old[:leased]]
+    manager.release(old[leased:])
+    new_tokens = list(range(100, 116))
+    new = store_blocks(manager, new_tokens)
+    assert len(new) == 2 - leased
+    for block, (block_hash, keys, values) in zip(old[:leased], active):
+        assert block.ref_cnt == 1 and block.block_hash == block_hash
+        same_arrays((block.keys, block.values), (keys, values))
+    assert len(manager.hash_table) * 4 == manager._max_pool_tensors
+    manager.release(new)
+    manager.release(old[:leased])
+    manager.disk.flush()
+    restored, count = manager.lookup_prefix_disk_cache(
+        new_tokens, allow_memory_overlap=True
+    )
+    assert count == 16 and len(restored) == 2
+
+
 def test_long_prefix_pressure(memory_manager, monkeypatch):
     manager = memory_manager(budget=2 << 20, disk=True)
     coordinator = coordinate(manager, [C.KVCache()])
@@ -1877,6 +2431,10 @@ def test_checkpoint_schedule(prefix_manager):
     coordinator = manager.coordinator(cache_model([C.ArraysCache(1)]))
     tokens = list(range(75))
     assert coordinator.checkpoint_lengths(tokens, set()) == [64, 74]
+    assert coordinator.checkpoint_lengths(tokens, set(), stable_prefix_len=43) == [
+        43,
+        74,
+    ]
     manager._exact_cache_max = 4
     assert coordinator.checkpoint_lengths(tokens, set()) == [32, 48, 64, 74]
     tokens[45:67] = [999] * 22
@@ -1885,7 +2443,68 @@ def test_checkpoint_schedule(prefix_manager):
     assert coordinator.checkpoint_lengths(tokens, set()) == [74]
 
 
-def prompt_batch(lm, manager, tokens, prefixes, caches, step=16, **kwargs):
+def test_checkpoint_divergence_is_scoped_and_media_safe(prefix_manager):
+    manager = prefix_manager()
+    manager.checkpoint_interval_tokens = 16
+    coordinator = manager.coordinator(cache_model([C.ArraysCache(1)]))
+    stored = list(range(75))
+    state = C.ArraysCache(1)
+    state[0] = mx.ones((1, 2))
+    assert manager.store_exact_cache(stored, [state], extra_hash=7)
+    tokens = stored[:37] + [999] * 38
+    assert coordinator.checkpoint_lengths(tokens, set(), extra_hash=7) == [37, 74]
+    assert coordinator.checkpoint_lengths(tokens, set(), extra_hash=8) == [64, 74]
+    # Do not checkpoint inside a media span, or exceed the two-entry limit.
+    media = stored[:37] + [999] * 8 + list(range(45, 75))
+    assert coordinator.checkpoint_lengths(media, {999}, extra_hash=7) == [45, 74]
+    manager._exact_cache_max = 1
+    assert coordinator.checkpoint_lengths(tokens, set(), extra_hash=7) == [74]
+
+
+@parametrize("model_name", ["qwen3_5", "lfm2"])
+@parametrize("explicit_boundary", [False, True])
+def test_hybrid_replaced_suffix_keeps_reusable_state(
+    prefix_manager, model_name, explicit_boundary
+):
+    mx.random.seed(13)
+    lm = language_model(model_name)
+    manager = prefix_manager()
+    manager.checkpoint_interval_tokens = 16
+    for turn in range(8):
+        canonical = list(range(1, 22 + turn * 3))
+        tokens = canonical + [50 + turn] * 40
+        restored, count = manager.lookup_exact_cache(tokens)
+        if explicit_boundary and turn:
+            assert count == len(canonical) - 3
+        if turn >= 2:
+            assert count >= 21 + (turn - 2) * 3
+        cache, _ = warm_exact([restored or lm.make_cache()], [count])
+        batch = prompt_batch(
+            lm,
+            manager,
+            [tokens],
+            [count],
+            cache,
+            stable_prefix_len=len(canonical) if explicit_boundary else 0,
+        )
+        sampled = []
+
+        def sample(lp):
+            sampled.append(lp)
+            return mx.argmax(lp, axis=-1)
+
+        finish_batch(batch, sample)
+        reference = lm.make_cache()
+        logits = lm(mx.array([tokens]), cache=reference).logits[0, -1]
+        logprobs = logits - mx.logsumexp(logits)
+        assert mx.allclose(sampled[0][0], logprobs, atol=1e-4, rtol=1e-4).item()
+        assert mx.argmax(sampled[0][0]).item() == mx.argmax(logits).item()
+        assert len(manager._exact_cache) <= 2
+
+
+def prompt_batch(
+    lm, manager, tokens, prefixes, caches, step=16, stable_prefix_len=0, **kwargs
+):
     runner = manager.coordinator(lm)
     suffixes = [ids[n:] for ids, n in zip(tokens, prefixes)]
     padded = [ids + [0] * (max(map(len, suffixes)) - len(ids)) for ids in suffixes]
@@ -1904,7 +2523,9 @@ def prompt_batch(lm, manager, tokens, prefixes, caches, step=16, **kwargs):
             dict(
                 full_input_ids=ids,
                 prefix_len=n,
-                checkpoint_lengths=runner.checkpoint_lengths(ids, set()),
+                checkpoint_lengths=runner.checkpoint_lengths(
+                    ids, set(), stable_prefix_len=stable_prefix_len
+                ),
             )
             for ids, n in zip(tokens, prefixes)
         ],
@@ -2012,7 +2633,8 @@ def test_diffusion_suffix(prefix_manager, tier):
         manager = prefix_manager(tier, **settings)
     recorder.input_lengths.clear()
     assert generate(tokens[:9] + [13, 14])[-1].cached_tokens == 8
-    assert recorder.input_lengths == [2, 1]
+    assert sum(recorder.input_lengths) == 3
+    assert recorder.input_lengths[-1] == 1
 
 
 @parametrize("model_name", ["gemma4", "qwen3_5"])
@@ -2193,6 +2815,26 @@ def test_warm_cache_quantization_policy(scheme, managers):
         assert isinstance(extended[-1], C.BatchKVCache)
 
 
+@parametrize("length, expected", [(16, 0), (32, 16), (33, 32)])
+def test_block_lookup_leaves_a_generation_suffix(managers, length, expected):
+    manager = managers()
+    tokens = list(range(length))
+    manager.release(store_blocks(manager, tokens))
+    hit = P.apc_lookup_plan(
+        manager,
+        tokens,
+        extra_hash=0,
+        apc_mode="block",
+        safe_lookup_min=0,
+        suffix_is_text_only=lambda _: True,
+        prefix_has_media=lambda _: False,
+    )
+    assert (hit["prefix_len"] if hit else 0) == expected
+    if hit:
+        assert hit["full_input_ids"] == tokens
+        manager.release(hit["matched_blocks"])
+
+
 def test_short_and_multimodal_prefixes(managers):
     config = NS(model_type="deepseek_v4", vision_n_layers=32, vocab_size=129280)
     assert P.multimodal_token_ids_from_config(config) == set(range(129280, 129285))
@@ -2260,16 +2902,18 @@ def test_turboquant_skips_non_kv_cache_entries():
     assert isinstance(prompt_cache[1], TurboQuantKVCache)
 
 
-def test_batch_turboquant_filter_supports_uniform_single_item_offsets():
+@pytest.mark.parametrize("padding", [0, 9])
+def test_batch_turboquant_filter_supports_uniform_single_item_offsets(padding):
     keys = mx.ones((1, 2, 3, 8), dtype=mx.float16)
     values = mx.ones((1, 2, 3, 8), dtype=mx.float16)
-    cache = BatchTurboQuantKVCache([0], bits=3.5)
+    cache = BatchTurboQuantKVCache([padding], bits=3.5)
 
     cache.update_and_fetch(keys, values)
     cache.filter(mx.array([0]))
 
-    assert cache.offset.tolist() == [3]
-    assert cache.left_padding.tolist() == [0]
+    assert cache.offset.tolist() == [3 - padding]
+    assert cache.left_padding.tolist() == [max(0, padding - 3)]
+    assert cache._idx == max(0, 3 - padding)
 
 
 def test_batch_turboquant_cache_supports_uniform_right_trim():

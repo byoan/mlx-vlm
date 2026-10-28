@@ -55,6 +55,7 @@ def test_shared_fp8_loading_preserves_native_experts_and_ple(transformed):
                 ple_storage=None,
                 tie_word_embeddings=False,
                 num_hidden_layers=1,
+                num_experts=2,
             )
         )
     )
