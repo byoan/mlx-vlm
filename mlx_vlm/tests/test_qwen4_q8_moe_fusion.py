@@ -30,6 +30,8 @@ class RouterFixture(nn.Module):
         self.shared_expert = nn.Identity()
         self.switch_mlp = nn.Identity()
         self.top_k = top_k
+        # The reference routing renormalizes top-k scores only when this is set
+        self.norm_topk_prob = True
 
 
 def routed(_module, x, indices):

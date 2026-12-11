@@ -331,6 +331,7 @@ class Qwen4MixedVerifier(Qwen4ExpBatchInvariantForward):
             return super()._feed_forward(module, x)
         gates = mx.softmax(self._linear(module.gate, x), axis=-1, precise=True)
         ids = mx.argpartition(gates, kth=-10, axis=-1)[..., -10:]
+        ids = mx.stop_gradient(ids)
         scores = mx.take_along_axis(gates, ids, axis=-1)
         scores = scores / scores.sum(axis=-1, keepdims=True)
         down, inv = self._expert(module.switch_mlp, x, ids)

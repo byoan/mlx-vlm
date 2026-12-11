@@ -72,3 +72,19 @@ M3 Ultra-only tests retain their device guards and must be run on the Mac Studio
 Full-model throughput, acceptance rates and the original concurrent workload
 still require deployment testing. The previous branch remains the validated
 full-model fallback.
+
+## Port onto upstream 0.8.4 (2026-12-11)
+
+Branch: `dev-qwen4-upstream-0.8.4`, created from `upstream/main` at `502f350f` (v0.8.4). The custom commits of `dev-qwen4-upstream-0.7.11` are replayed in order, except the MTP cohort work. `dev-qwen4-upstream-0.7.11` is unchanged for rollback.
+
+Replayed: the runtime port, asynchronous QSA verifier pairs, vectorized sharded embedding grouping, stride-aware QSA (both commits) and radix QSA kernel reuse.
+
+Not replayed: opt-in MTP cohorts (`3785d38a`) and continuous MTP admission with batched temporal kernels (`d41d5cbe`). Upstream's `MTPBatch` (#2648) now shares one target verification between requests, so `MLX_VLM_QWEN4_MTP_BATCH_SIZE` has no effect on this branch. Upstream MTP drafters still require uniform acceptance across rows and fall back to row-by-row drafting otherwise, which the cohorts handled.
+
+- The indexed QSA kernel takes upstream's loop over the whole incomplete tail (#2942) with the fork's strided addressing. Qwen3.8-Flash-Next uses blocks of 4, so its tail never exceeded the 32 SIMD groups the previous single-position read covered.
+- The MTP drafter uses upstream's `MTP_EXPERT_PROJECTIONS` mapping. The fork keeps renaming the `<projection>_scales` keys of native MXFP8 drafter exports in front of it.
+- Weight loading keeps upstream's `"mtp." not in key` filter, which also drops prefixed MTP keys of mlx-lm conversions, and passes `native_mxfp8=True`.
+- `BatchQSAKVCache.filter`, the expert-reuse kernel's float promotion for MLX >= 0.32.4, `mx.stop_gradient` on the fork's routing indices and the FP8 loading test's `num_experts` come from the 0.7.11 merge.
+- Upstream's reference MoE routing renormalizes top-k scores only when `norm_topk_prob` is set. The fused Q8 routing always renormalizes, which matches Qwen3.8-Flash-Next: its config leaves `norm_topk_prob` at its default, true. The Q8 fusion test fixture now sets it.
+
+Verified with MLX 0.32.5 and Transformers 5.12.1: the Qwen4, GDN state and sampled MTP tests pass (565 passed, 35 skipped, 399 subtests), as they do on `dev-qwen4-upstream-0.7.11` in the same environment. No checkpoint-level throughput, acceptance-rate, or numerical parity run has been repeated on this branch.
