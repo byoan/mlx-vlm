@@ -2298,6 +2298,9 @@ class ResponseGenerator:
                     ),
                 )
                 admitting.extend(new_items)
+            # Only the admission queue should retain raw media while the
+            # worker processes the batch or waits for the next arrival
+            del new_items
             if should_stop and not running:
                 break
             while admitting:
@@ -2312,6 +2315,7 @@ class ResponseGenerator:
                         scheduler.fail(error)
                     request.fail(error)
                 admitting.popleft()
+                del request
 
             for key, (engine, active) in list(groups.items()):
                 if not active:
